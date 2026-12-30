@@ -11,31 +11,44 @@
        - if match-length nibble = 15: read extension bytes (as above).
        - copy (match-length nibble + extensions + 4) bytes from `offset`
          bytes back in the output, byte-by-byte (overlap allowed).
-     The final sequence ends after its literals: it has no offset/match. *)
+     The final sequence ends after its literals: it has no offset/match.
+     End-of-block rules for encoders: the last 5 bytes are always literals and
+     the last match starts at least 12 bytes before the end of the data. *)
 structure Lz4 :> LZ4 =
 struct
   exception Lz4
 
   val minMatch = 4
+  val lastLiterals = 5     (* bytes at the end that must be literals *)
+  val mfLimit = 12         (* a match starts at least this far from the end *)
+
+  (* Largest input the reference encoder accepts (LZ4_MAX_INPUT_SIZE), so no
+     valid block decodes to more. Fits MLton's 32-bit int. *)
+  val maxOutput = 0x7E000000
 
   (* ============================ DECOMPRESS ============================ *)
 
   fun decompress (input : Word8Vector.vector) : Word8Vector.vector =
     let
       val n = Word8Vector.length input
-      val out = ref (Array.array (if n < 16 then 16 else n * 3, 0w0 : Word8.word))
+      val out = ref (Array.array (if n < 16 then 16
+                                  else if n > maxOutput div 3 then n
+                                  else n * 3, 0w0 : Word8.word))
       val outLen = ref 0
 
       fun ensure extra =
         let
+          val () = if extra > maxOutput - !outLen then raise Lz4 else ()
           val need = !outLen + extra
           val cap = Array.length (!out)
         in
           if need <= cap then ()
           else
             let
-              val newCap = ref (if cap = 0 then 16 else cap)
-              val () = while !newCap < need do newCap := !newCap * 2
+              val newCap = ref cap
+              val () = while !newCap < need do
+                         newCap := (if !newCap > maxOutput div 2 then maxOutput
+                                    else !newCap * 2)
               val a = Array.array (!newCap, 0w0 : Word8.word)
             in
               Array.copy { src = !out, dst = a, di = 0 };
@@ -52,18 +65,23 @@ struct
         if i < 0 orelse i >= n then raise Lz4
         else Word8Vector.sub (input, i)
 
-      (* read length extension starting at input index i; returns (added, nextI) *)
-      fun readExt i acc =
+      (* read length extension starting at input index i; returns (added, nextI).
+         A length above `limit` is malformed; stopping there also keeps the sum
+         inside a 32-bit int. *)
+      fun readExt limit i acc =
         let
+          val () = if acc > limit then raise Lz4 else ()
           val b = Word8.toInt (getIn i)
         in
-          if b = 255 then readExt (i + 1) (acc + 255)
+          if b = 255 then readExt limit (i + 1) (acc + 255)
           else (acc + b, i + 1)
         end
 
       (* main loop; i = current read index in input *)
       fun loop i =
-        if i >= n then ()
+        (* a block ends with a literals-only sequence, so running out of input
+           where a token is due means it is empty or truncated *)
+        if i >= n then raise Lz4
         else
           let
             val token = Word8.toInt (getIn i)
@@ -73,10 +91,11 @@ struct
 
             (* literal length *)
             val (litLen, i) =
-              if litNibble = 15 then readExt i 15
+              if litNibble = 15 then readExt n i 15
               else (litNibble, i)
 
             (* copy literals *)
+            val () = if litLen > n - i then raise Lz4 else ()
             val () = ensure litLen
             fun copyLits (k, j) =
               if k >= litLen then j
@@ -97,7 +116,7 @@ struct
 
                 (* match length *)
                 val (matchLen, i) =
-                  if matchNibble = 15 then readExt i (15 + minMatch)
+                  if matchNibble = 15 then readExt maxOutput i (15 + minMatch)
                   else (matchNibble + minMatch, i)
 
                 (* copy match byte-by-byte (overlap aware) *)
@@ -210,7 +229,7 @@ struct
          anchor = start of pending literals.
          p = current scan position. *)
       fun scan (p, anchor) =
-        if p + minMatch > n then
+        if p > n - mfLimit then
           (* flush remaining literals as final sequence *)
           emitSeq (anchor, n, 0, 0)
         else
@@ -226,7 +245,7 @@ struct
               let
                 (* extend the match forward *)
                 fun extend len =
-                  if p + len < n andalso sub (cand + len) = sub (p + len)
+                  if p + len < n - lastLiterals andalso sub (cand + len) = sub (p + len)
                   then extend (len + 1) else len
                 val matchLen = extend minMatch
                 val offset = p - cand

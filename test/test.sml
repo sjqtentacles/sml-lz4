@@ -45,7 +45,9 @@ struct
 
       (* back-reference: token 0x13 (litlen=1, matchlen nibble=3 -> 3+4=7),
          literal 'a'=0x61, offset=1 (0x01 0x00). Output = 8 'a's. *)
-      val refBlock = bytes [0x13, 0x61, 0x01, 0x00]
+      (* Every block ends with a literals-only sequence; here and below that is
+         the empty one, token 0x00. *)
+      val refBlock = bytes [0x13, 0x61, 0x01, 0x00, 0x00]
       val () = checkBytes "back-ref block -> 8 'a's"
                  (repeat (8, 0x61), Lz4.decompress refBlock)
 
@@ -62,14 +64,14 @@ struct
          token: litlen=1 (nibble 1), matchlen nibble 15 -> 0x1F.
          literal 0x63, offset 1 (0x01 0x00), match ext byte 0x00.
          Output = 20 'c's (1 literal + 19 copied). *)
-      val longMatchBlock = bytes [0x1F, 0x63, 0x01, 0x00, 0x00]
+      val longMatchBlock = bytes [0x1F, 0x63, 0x01, 0x00, 0x00, 0x00]
       val () = checkBytes "long-match block (matchlen ext) -> 20 'c's"
                  (repeat (20, 0x63), Lz4.decompress longMatchBlock)
 
       (* overlapping copy with offset 2: literals "ab", then match len 4 at
          offset 2 -> copies a,b,a,b. token litlen=2 nibble 2,
          matchlen 4 -> nibble 0 -> 0x20. literals 0x61 0x62, offset 2. *)
-      val overlapBlock = bytes [0x20, 0x61, 0x62, 0x02, 0x00]
+      val overlapBlock = bytes [0x20, 0x61, 0x62, 0x02, 0x00, 0x00]
       val () = checkBytes "overlapping copy offset 2 -> ababab"
                  (strBytes "ababab", Lz4.decompress overlapBlock)
 
@@ -84,6 +86,79 @@ struct
       (* offset larger than current output -> invalid *)
       val () = checkRaises "offset beyond output raises"
                  (fn () => Lz4.decompress (bytes [0x13, 0x61, 0x05, 0x00]))
+
+      (* these must raise Lz4 itself, not Overflow or Size *)
+      fun raisesLz4 name v =
+        check name ((ignore (Lz4.decompress v); false)
+                    handle Lz4.Lz4 => true | _ => false)
+      val () = raisesLz4 "empty input raises Lz4" (bytes [])
+      val () = raisesLz4 "block ending after a match raises Lz4"
+                 (bytes [0x13, 0x61, 0x01, 0x00])
+      val () = raisesLz4 "block ending after a long match raises Lz4"
+                 (bytes [0x1F, 0x63, 0x01, 0x00, 0x00])
+      val () = raisesLz4 "block cut at an inner sequence boundary raises Lz4"
+                 (bytes [0x13, 0x61, 0x01, 0x00, 0x13, 0x62, 0x01, 0x00])
+      val () = raisesLz4 "255015 literals claimed, none present"
+                 (bytes (0xF0 :: List.tabulate (1000, fn _ => 0xFF) @ [0x00]))
+      val () = raisesLz4 "one literal short raises Lz4"
+                 (bytes ([0xF0, 0x01] @ List.tabulate (15, fn _ => 0x62)))
+      (* length sums that pass 2^31 on MLton's 32-bit int *)
+      val () = raisesLz4 "literal length past 2^31 raises Lz4"
+                 (Word8Vector.tabulate (8421506,
+                    fn 0 => 0wxF0 | _ => 0wxFF))
+      val () = raisesLz4 "match length past 2^31 raises Lz4"
+                 (Word8Vector.tabulate (8421510,
+                    fn 0 => 0wx1F | 1 => 0wx61 | 2 => 0w1 | 3 => 0w0 | _ => 0wxFF))
+
+      (* ===== compress: end-of-block rules ===== *)
+      val () = section "end-of-block rules"
+      (* Walk a block's tokens. True when it ends with a literals-only
+         sequence and, if it has a match, the last 5 bytes are literals and
+         the last match starts at least 12 bytes before the end. *)
+      fun endsWell total block =
+        let
+          val n = Word8Vector.length block
+          fun at i = Word8.toInt (Word8Vector.sub (block, i))
+          fun ext (i, acc) =
+            if at i = 255 then ext (i + 1, acc + 255) else (acc + at i, i + 1)
+          (* out = bytes produced; last = start of the latest match, or ~1 *)
+          fun go (i, out, last) =
+            let
+              val tok = at i
+              val (lits, i) = if tok div 16 = 15 then ext (i + 1, 15)
+                              else (tok div 16, i + 1)
+              val i = i + lits and out = out + lits
+            in
+              if i = n then
+                out = total
+                andalso (last < 0 orelse (lits >= 5 andalso total - last >= 12))
+              else
+                let
+                  val (m, i) = if tok mod 16 = 15 then ext (i + 2, 19)
+                               else (tok mod 16 + 4, i + 2)
+                in go (i, out + m, out) end
+            end
+        in go (0, 0, ~1) end handle Subscript => false
+
+      val () = checkBytes "8 'a's are all literals"
+                 (bytes (0x80 :: List.tabulate (8, fn _ => 0x61)),
+                  Lz4.compress (repeat (8, 0x61)))
+      val () = checkBytes "12 'a's are all literals"
+                 (bytes (0xC0 :: List.tabulate (12, fn _ => 0x61)),
+                  Lz4.compress (repeat (12, 0x61)))
+      val () = checkBytes "13 'a's: 1 literal, 7-byte match, 5 literals"
+                 (bytes [0x13, 0x61, 0x01, 0x00, 0x50, 0x61, 0x61, 0x61, 0x61, 0x61],
+                  Lz4.compress (repeat (13, 0x61)))
+      fun sweep name f =
+        check name
+          (List.all (fn n =>
+             let val v = bytes (List.tabulate (n, f))
+                 val c = Lz4.compress v
+             in endsWell n c andalso Lz4.decompress c = v end)
+             (List.tabulate (300, fn n => n)))
+      val () = sweep "one byte repeated, lengths 0..299" (fn _ => 0x61)
+      val () = sweep "period 4, lengths 0..299" (fn i => i mod 4)
+      val () = sweep "period 11, lengths 0..299" (fn i => i mod 11)
 
       (* ===== compress -> own decode (round trip) ===== *)
       val () = section "round-trip"

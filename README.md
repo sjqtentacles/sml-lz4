@@ -76,7 +76,8 @@ end
 
 `decompress` raises `Lz4` on malformed or truncated block data (e.g. a
 back-reference offset of zero, an offset that points before the start of the
-output, or truncated literal/offset bytes).
+output, truncated literal/offset bytes, or a block, including an empty one, that
+ends without its final literals-only sequence).
 
 ## Example
 
@@ -88,7 +89,7 @@ byte-identical under MLton and Poly/ML):
 ```
 LZ4 block codec over a repetitive string:
   original length     = 59 bytes
-  compressed length   = 26 bytes
+  compressed length   = 31 bytes
   round-trip matches  = true
 
 Decompressing malformed input:
@@ -113,7 +114,7 @@ make test        # MLton
 make test-poly   # Poly/ML
 ```
 
-Both compilers report `26 passed, 0 failed`.
+Both compilers report `40 passed, 0 failed`.
 
 ## License
 
